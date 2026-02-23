@@ -1,0 +1,72 @@
+name: Build TasseIBKR
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+jobs:
+  build-macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install dependencies
+        run: pip install openpyxl pywebview pyinstaller
+      - name: Build macOS app
+        run: |
+          pyinstaller --onedir --windowed --name TasseIBKR \
+            --icon icon.icns \
+            --add-data "tasse_ibkr.py:." \
+            gui.py
+      - name: Create DMG
+        run: |
+          mkdir -p dmg_contents
+          cp -R dist/TasseIBKR.app dmg_contents/
+          hdiutil create -volname "TasseIBKR" -srcfolder dmg_contents \
+            -ov -format UDZO TasseIBKR-macOS.dmg
+      - uses: actions/upload-artifact@v4
+        with:
+          name: TasseIBKR-macOS
+          path: TasseIBKR-macOS.dmg
+
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install dependencies
+        run: pip install openpyxl pywebview pyinstaller
+      - name: Build Windows exe
+        run: |
+          pyinstaller --onedir --windowed --name TasseIBKR `
+            --icon icon.ico `
+            --add-data "tasse_ibkr.py;." `
+            gui.py
+      - name: Zip output
+        run: Compress-Archive -Path dist\TasseIBKR -DestinationPath TasseIBKR-Windows.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: TasseIBKR-Windows
+          path: TasseIBKR-Windows.zip
+
+  release:
+    needs: [build-macos, build-windows]
+    runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+      - name: Create Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            TasseIBKR-macOS/TasseIBKR-macOS.dmg
+            TasseIBKR-Windows/TasseIBKR-Windows.zip
+          generate_release_notes: true
