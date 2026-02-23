@@ -166,8 +166,6 @@ def parse_trades(sections: Dict) -> List[Trade]:
         if len(row) < 2 or row[0].strip() != "Order":
             continue
         asset_type = row[1].strip()
-        if asset_type == "Forex":
-            continue
         currency = row[2].strip()
         symbol = row[3].strip()
         dt = row[4].strip()
@@ -184,6 +182,95 @@ def parse_trades(sections: Dict) -> List[Trade]:
                             close_price, proceeds, commission, basis,
                             realized_pl, mtm_pl, codes))
     return trades
+
+
+# Moltiplicatori futures noti (IBKR). Aggiungere altri se necessario.
+FUTURES_MULTIPLIERS = {
+    "ES": 50,     # E-mini S&P 500
+    "MES": 5,     # Micro E-mini S&P 500
+    "NQ": 20,     # E-mini NASDAQ 100
+    "MNQ": 2,     # Micro E-mini NASDAQ 100
+    "YM": 5,      # E-mini Dow
+    "MYM": 0.5,   # Micro E-mini Dow
+    "RTY": 50,    # E-mini Russell 2000
+    "M2K": 5,     # Micro E-mini Russell 2000
+    "GC": 100,    # Gold
+    "MGC": 10,    # Micro Gold
+    "SI": 5000,   # Silver
+    "SIL": 1000,  # Micro Silver
+    "CL": 1000,   # Crude Oil
+    "MCL": 100,   # Micro Crude Oil
+    "NG": 10000,  # Natural Gas
+    "ZB": 1000,   # 30Y Treasury Bond
+    "ZN": 1000,   # 10Y Treasury Note
+    "ZF": 1000,   # 5Y Treasury Note
+    "6E": 125000, # Euro FX
+    "M6E": 12500, # Micro Euro FX
+    "6B": 62500,  # British Pound
+    "6J": 12500000, # Japanese Yen
+    "FGBL": 1000, # Euro-Bund (Eurex)
+    "FGBM": 1000, # Euro-Bobl (Eurex)
+    "FDAX": 25,   # DAX (Eurex)
+    "FSXE": 50,   # Euro Stoxx 50 (Eurex)
+    "ESTX50": 10, # Euro Stoxx 50 mini
+}
+
+
+def get_futures_multiplier(symbol: str) -> int:
+    """Estrae il moltiplicatore per un contratto futures dal simbolo."""
+    # Symbol format: "ESZ5", "MESH5", "CLF6", etc.
+    # Try matching progressively shorter prefixes
+    base = symbol.rstrip("0123456789")  # strip trailing digits
+    # Remove month code (last letter of base)
+    for prefix_len in range(len(base), 1, -1):
+        prefix = base[:prefix_len]
+        if prefix in FUTURES_MULTIPLIERS:
+            return FUTURES_MULTIPLIERS[prefix]
+    # Default: 1 (user should add to FUTURES_MULTIPLIERS)
+    return 1
+
+
+def parse_forex_trades(sections: Dict, rates: Dict[str, float]) -> list:
+    """
+    Parsa i trade Forex dall'Activity Statement.
+    Forex P&L da trading = differenza tra prezzo di acquisto e vendita della coppia.
+    Tassato al 26% nel quadro RT (art. 67 c.1 lett. c-ter TUIR) se soglia superata.
+    Restituisce lista di dict con P&L già in EUR.
+    """
+    forex_results = []
+    for row in sections.get("Dettaglio eseguiti", []):
+        if len(row) < 2 or row[0].strip() != "Order":
+            continue
+        asset_type = row[1].strip()
+        if asset_type != "Forex":
+            continue
+        currency = row[2].strip()
+        symbol = row[3].strip()
+        dt = row[4].strip()
+        qty = parse_number(row[5])
+        price = parse_number(row[6])
+        proceeds = parse_number(row[8])
+        commission = parse_number(row[9])
+        realized_pl = parse_number(row[11])
+        codes = row[13].strip() if len(row) > 13 else ""
+
+        # IBKR fornisce realized_pl in USD per forex trades
+        if realized_pl != 0:
+            rate = get_rate(rates, dt)
+            pl_eur = realized_pl * rate
+            forex_results.append({
+                "symbol": symbol,
+                "date": dt,
+                "qty": qty,
+                "price": price,
+                "proceeds": proceeds,
+                "commission": commission,
+                "realized_pl_usd": realized_pl,
+                "pl_eur": pl_eur,
+                "rate": rate,
+            })
+
+    return forex_results
 
 
 # ══════════════════════════════════════════════════════════════════════
@@ -206,8 +293,13 @@ def calculate_matching(trades: List[Trade], rates: Dict[str, float],
 
     for symbol, sym_trades in sorted(by_symbol.items()):
         sym_trades.sort(key=lambda t: t.datetime_str)
-        mult = 100 if "Opzioni" in sym_trades[0].asset_type else 1
         asset_type = sym_trades[0].asset_type
+        if "Opzioni" in asset_type:
+            mult = 100
+        elif "Futures" in asset_type or "Future" in asset_type:
+            mult = get_futures_multiplier(symbol)
+        else:
+            mult = 1
 
         lots: List[LotEntry] = []
         direction = 0  # +1=long, -1=short
@@ -594,7 +686,7 @@ def calculate_forex(sections: Dict, trades: List[Trade], rates: Dict[str, float]
 # ══════════════════════════════════════════════════════════════════════
 
 def run_calculation(csv_file: str, anno: int, method: str = "lifo",
-                    cache_dir: str = None) -> dict:
+                    cache_dir: str = None, minusvalenze_pregresse: float = 0.0) -> dict:
     """Esegue il calcolo completo e restituisce tutti i risultati."""
     if cache_dir is None:
         cache_dir = os.path.dirname(os.path.abspath(csv_file))
@@ -605,19 +697,41 @@ def run_calculation(csv_file: str, anno: int, method: str = "lifo",
 
     stock_trades = [t for t in trades if t.asset_type == "Azioni"]
     option_trades = [t for t in trades if "Opzioni" in t.asset_type]
+    futures_trades = [t for t in trades if "Future" in t.asset_type or "Futures" in t.asset_type]
 
-    print(f"Trade: {len(stock_trades)} azioni, {len(option_trades)} opzioni")
+    print(f"Trade: {len(stock_trades)} azioni, {len(option_trades)} opzioni, {len(futures_trades)} futures")
 
     stock_results, stock_open = calculate_matching(stock_trades, rates, method)
     option_results, option_open = calculate_matching(option_trades, rates, method)
-    all_results = stock_results + option_results
+    futures_results, futures_open = calculate_matching(futures_trades, rates, method)
+    all_results = stock_results + option_results + futures_results
+
+    # Forex trading P&L
+    forex_trading = parse_forex_trades(sections, rates)
+    forex_trading_pl = sum(f["pl_eur"] for f in forex_trading)
+    if forex_trading:
+        print(f"  Forex trading: {len(forex_trading)} operazioni, P&L {forex_trading_pl:+,.2f} EUR")
 
     # RT
     stock_plus = sum(r.gain_eur for r in stock_results if r.gain_eur > 0)
     stock_minus = sum(r.gain_eur for r in stock_results if r.gain_eur < 0)
     opt_plus = sum(r.gain_eur for r in option_results if r.gain_eur > 0)
     opt_minus = sum(r.gain_eur for r in option_results if r.gain_eur < 0)
-    total_gain = stock_plus + stock_minus + opt_plus + opt_minus
+    fut_plus = sum(r.gain_eur for r in futures_results if r.gain_eur > 0)
+    fut_minus = sum(r.gain_eur for r in futures_results if r.gain_eur < 0)
+    forex_trd_plus = sum(f["pl_eur"] for f in forex_trading if f["pl_eur"] > 0)
+    forex_trd_minus = sum(f["pl_eur"] for f in forex_trading if f["pl_eur"] < 0)
+
+    total_gain = (stock_plus + stock_minus + opt_plus + opt_minus +
+                  fut_plus + fut_minus + forex_trd_plus + forex_trd_minus)
+
+    # Minusvalenze pregresse (anni precedenti, riportabili max 4 anni)
+    minus_preg_applied = 0.0
+    if minusvalenze_pregresse > 0 and total_gain > 0:
+        minus_preg_applied = min(minusvalenze_pregresse, total_gain)
+        total_gain -= minus_preg_applied
+        print(f"  Minusvalenze pregresse applicate: -{minus_preg_applied:,.2f} EUR (residuo: {minusvalenze_pregresse - minus_preg_applied:,.2f})")
+
     tax_rt = max(0, total_gain * TAX_RATE_RT)
 
     # RM
@@ -658,10 +772,17 @@ def run_calculation(csv_file: str, anno: int, method: str = "lifo",
         "results": all_results,
         "stock_results": stock_results,
         "option_results": option_results,
-        "open_positions": {**stock_open, **option_open},
+        "futures_results": futures_results,
+        "forex_trading": forex_trading,
+        "open_positions": {**stock_open, **option_open, **futures_open},
         "rt": {
             "stock_plus": stock_plus, "stock_minus": stock_minus,
             "option_plus": opt_plus, "option_minus": opt_minus,
+            "futures_plus": fut_plus, "futures_minus": fut_minus,
+            "forex_trading_plus": forex_trd_plus, "forex_trading_minus": forex_trd_minus,
+            "minusvalenze_pregresse": minusvalenze_pregresse,
+            "minus_preg_applied": minus_preg_applied,
+            "minus_preg_residue": max(0, minusvalenze_pregresse - minus_preg_applied + (abs(total_gain) if total_gain < 0 else 0)),
             "total_gain": total_gain, "tax": tax_rt,
         },
         "rm": {
@@ -705,10 +826,18 @@ def output_text(data: dict, config: dict, output_file: str = None):
     p("=" * 70)
 
     p(f"\n── QUADRO RT — Plusvalenze / Minusvalenze (26%) ──")
-    p(f"  Azioni:    plus {rt['stock_plus']:>+12.2f}  minus {rt['stock_minus']:>+12.2f}  netto {rt['stock_plus']+rt['stock_minus']:>+12.2f} EUR")
-    p(f"  Opzioni:   plus {rt['option_plus']:>+12.2f}  minus {rt['option_minus']:>+12.2f}  netto {rt['option_plus']+rt['option_minus']:>+12.2f} EUR")
+    p(f"  Azioni:       plus {rt['stock_plus']:>+12.2f}  minus {rt['stock_minus']:>+12.2f}  netto {rt['stock_plus']+rt['stock_minus']:>+12.2f} EUR")
+    p(f"  Opzioni:      plus {rt['option_plus']:>+12.2f}  minus {rt['option_minus']:>+12.2f}  netto {rt['option_plus']+rt['option_minus']:>+12.2f} EUR")
+    if rt.get("futures_plus", 0) or rt.get("futures_minus", 0):
+        p(f"  Futures:      plus {rt['futures_plus']:>+12.2f}  minus {rt['futures_minus']:>+12.2f}  netto {rt['futures_plus']+rt['futures_minus']:>+12.2f} EUR")
+    if rt.get("forex_trading_plus", 0) or rt.get("forex_trading_minus", 0):
+        p(f"  Forex trade:  plus {rt['forex_trading_plus']:>+12.2f}  minus {rt['forex_trading_minus']:>+12.2f}  netto {rt['forex_trading_plus']+rt['forex_trading_minus']:>+12.2f} EUR")
+    if rt.get("minus_preg_applied", 0) > 0:
+        p(f"  Minus. pregresse:                                    {-rt['minus_preg_applied']:>+12.2f} EUR")
     p(f"  TOTALE RT:                                           {rt['total_gain']:>+12.2f} EUR")
     p(f"  Imposta RT (26%):                                    {rt['tax']:>12.2f} EUR")
+    if rt.get("minus_preg_residue", 0) > 0:
+        p(f"  Minusvalenze riportabili: {rt['minus_preg_residue']:>10.2f} EUR (max 4 anni)")
 
     p(f"\n── QUADRO RM — Redditi di Capitale ──")
     p(f"  Lordo: {rm['total_gross']:.2f} EUR  |  Ritenute: {rm['total_withholding']:.2f} EUR")
@@ -859,6 +988,15 @@ def output_xlsx(data: dict, config: dict, output_file: str):
         ("Plusvalenze Opzioni", rt["option_plus"], "-"),
         ("Minusvalenze Azioni", rt["stock_minus"], "-"),
         ("Minusvalenze Opzioni", rt["option_minus"], "-"),
+    ]
+    if rt.get("futures_plus") or rt.get("futures_minus"):
+        cover_rows.append(("Plusvalenze Futures", rt["futures_plus"], "-"))
+        cover_rows.append(("Minusvalenze Futures", rt["futures_minus"], "-"))
+    if rt.get("forex_trading_plus") or rt.get("forex_trading_minus"):
+        cover_rows.append(("Forex Trading P&L", rt["forex_trading_plus"] + rt["forex_trading_minus"], "-"))
+    if rt.get("minus_preg_applied", 0) > 0:
+        cover_rows.append(("Minus. pregresse applicate", -rt["minus_preg_applied"], "-"))
+    cover_rows += [
         ("NETTO Plusvalenze", "-", rt["total_gain"]),
         ("Imposta RT 26%", "-", rt["tax"]),
         ("Dividendi + Interessi (netto)", "-", rm["total_gross"] + rm["total_withholding"]),
@@ -945,19 +1083,34 @@ def output_xlsx(data: dict, config: dict, output_file: str):
     ws.cell(row=r, column=5, value="Netto €")
     r += 1
 
-    for label, plus, minus in [("Azioni", rt["stock_plus"], rt["stock_minus"]),
-                                ("Opzioni", rt["option_plus"], rt["option_minus"])]:
+    rt_items = [("Azioni", rt["stock_plus"], rt["stock_minus"]),
+                ("Opzioni", rt["option_plus"], rt["option_minus"])]
+    if rt.get("futures_plus") or rt.get("futures_minus"):
+        rt_items.append(("Futures", rt["futures_plus"], rt["futures_minus"]))
+    if rt.get("forex_trading_plus") or rt.get("forex_trading_minus"):
+        rt_items.append(("Forex Trading", rt["forex_trading_plus"], rt["forex_trading_minus"]))
+
+    all_plus = sum(x[1] for x in rt_items)
+    all_minus = sum(x[2] for x in rt_items)
+
+    for label, plus, minus in rt_items:
         ws.cell(row=r, column=2, value=label).font = NORMAL
         eur_cell(ws, r, 3, plus)
         eur_cell(ws, r, 4, minus)
         ws.cell(row=r, column=5, value=plus + minus).number_format = EUR
         r += 1
 
+    # Minusvalenze pregresse
+    if rt.get("minus_preg_applied", 0) > 0:
+        ws.cell(row=r, column=2, value="Minus. pregresse applicate").font = NORMAL
+        ws.cell(row=r, column=5, value=-rt["minus_preg_applied"]).number_format = EUR
+        r += 1
+
     # Totale RT
     amber_row(ws, r, 5)
     ws.cell(row=r, column=2, value="TOTALE")
-    eur_cell(ws, r, 3, rt["stock_plus"] + rt["option_plus"], bold=True)
-    eur_cell(ws, r, 4, rt["stock_minus"] + rt["option_minus"], bold=True)
+    eur_cell(ws, r, 3, all_plus, bold=True)
+    eur_cell(ws, r, 4, all_minus, bold=True)
     c = ws.cell(row=r, column=5, value=rt["total_gain"])
     c.number_format = EUR
     c.font = BOLD
@@ -966,6 +1119,10 @@ def output_xlsx(data: dict, config: dict, output_file: str):
     c = ws.cell(row=r, column=5, value=rt["tax"])
     c.number_format = EUR
     c.font = BOLD
+    if rt.get("minus_preg_residue", 0) > 0:
+        r += 1
+        ws.cell(row=r, column=2, value=f"Minusvalenze riportabili (max 4 anni)").font = SMALL
+        ws.cell(row=r, column=5, value=rt["minus_preg_residue"]).number_format = EUR
     r += 2
 
     # ── QUADRO RM ──
@@ -1433,6 +1590,8 @@ Riferimenti normativi:
     parser.add_argument("--xlsx", help="Output file XLSX (default: tasse_<anno>.xlsx)")
     parser.add_argument("--txt", help="Output file TXT con riepilogo testuale")
     parser.add_argument("--no-xlsx", action="store_true", help="Non generare XLSX")
+    parser.add_argument("--minusvalenze", type=float, default=0,
+                        help="Minusvalenze anni precedenti da compensare (EUR, max 4 anni)")
 
     args = parser.parse_args()
 
@@ -1451,7 +1610,8 @@ Riferimenti normativi:
     print(f"  {config['name']} · {config['account']}")
     print("=" * 60)
 
-    data = run_calculation(args.csv, args.anno, args.metodo)
+    data = run_calculation(args.csv, args.anno, args.metodo,
+                           minusvalenze_pregresse=args.minusvalenze)
 
     # Output testo
     txt_file = args.txt

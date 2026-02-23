@@ -42,6 +42,7 @@ python3 tasse_ibkr.py --csv statement.csv --anno 2025 --no-xlsx --txt risultati.
 | `--xlsx` | `tasse_<anno>.xlsx` | Path output XLSX |
 | `--txt` | (opzionale) | Path output riepilogo testuale |
 | `--no-xlsx` | false | Non generare XLSX |
+| `--minusvalenze` | 0 | Minusvalenze anni precedenti da compensare (EUR) |
 
 ## Requisiti
 
@@ -95,11 +96,12 @@ Dedotte automaticamente dai corrispettivi/costi (art. 68 TUIR).
 ### Operazioni gestite
 - ✅ Azioni (long e short)
 - ✅ Opzioni (apertura, chiusura, scadenza, assegnazione)
+- ✅ Futures (con moltiplicatori per contratto: ES, NQ, CL, GC, FDAX, ecc.)
+- ✅ Forex P&L da trading
+- ✅ Forex da detenzione valuta (soglia €51.645,69 / 7gg lavorativi)
 - ✅ Dividendi con ritenute estere e crediti d'imposta
 - ✅ Interessi (credito e debito)
-- ⬜ Futures (da implementare)
-- ⬜ Forex P&L (da implementare)
-- ⬜ Minusvalenze anni precedenti (da implementare)
+- ✅ Minusvalenze anni precedenti (`--minusvalenze`, riportabili max 4 anni)
 
 ## Riferimenti normativi
 

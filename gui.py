@@ -463,6 +463,15 @@ HTML = """
         <input type="text" id="output" placeholder="tasse_2025.xlsx">
       </div>
     </div>
+    <div class="row">
+      <div>
+        <label>Minusvalenze Pregresse €</label>
+        <input type="number" id="minusvalenze" placeholder="0.00" step="0.01" min="0" value="0">
+      </div>
+      <div style="display:flex;align-items:end;padding-bottom:14px">
+        <span style="color:#5a6a7a;font-size:12px">Da anni precedenti, max 4 anni (art. 68 TUIR)</span>
+      </div>
+    </div>
   </div>
 
   <button class="btn" id="calcBtn" onclick="calculate()" disabled>▶ &nbsp; Elabora Dichiarazione</button>
@@ -507,6 +516,7 @@ function calculate() {
     cf: (document.getElementById('cf').value || 'XXXXXXXXXXXXXXXX').toUpperCase(),
     conto: (document.getElementById('conto').value || 'UXXXXXXX').toUpperCase(),
     output: document.getElementById('output').value || '',
+    minusvalenze: parseFloat(document.getElementById('minusvalenze').value) || 0,
   };
   
   document.getElementById('calcBtn').disabled = true;
@@ -564,7 +574,9 @@ class Api:
                 'account': params['conto'],
             }
 
-            data = run_calculation(csv_file, anno, metodo)
+            minusvalenze = float(params.get('minusvalenze', 0))
+            data = run_calculation(csv_file, anno, metodo,
+                                   minusvalenze_pregresse=minusvalenze)
 
             # XLSX output
             xlsx_path = params.get('output', '').strip()
