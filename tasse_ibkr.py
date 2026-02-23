@@ -686,7 +686,8 @@ def calculate_forex(sections: Dict, trades: List[Trade], rates: Dict[str, float]
 # ══════════════════════════════════════════════════════════════════════
 
 def run_calculation(csv_file: str, anno: int, method: str = "lifo",
-                    cache_dir: str = None, minusvalenze_pregresse: float = 0.0) -> dict:
+                    cache_dir: str = None, minusvalenze_pregresse: float = 0.0,
+                    minus_by_year: dict = None) -> dict:
     """Esegue il calcolo completo e restituisce tutti i risultati."""
     if cache_dir is None:
         cache_dir = os.path.dirname(os.path.abspath(csv_file))
@@ -725,12 +726,55 @@ def run_calculation(csv_file: str, anno: int, method: str = "lifo",
     total_gain = (stock_plus + stock_minus + opt_plus + opt_minus +
                   fut_plus + fut_minus + forex_trd_plus + forex_trd_minus)
 
-    # Minusvalenze pregresse (anni precedenti, riportabili max 4 anni)
+    # Save raw gain before any adjustments
+    gain_raw = total_gain
+
+    # ── Minusvalenze pregresse per anno (art. 68 c.5 TUIR: max 4 anni) ──
+    # minus_by_year: {anno_di_maturazione: importo}
+    # Le minusvalenze scadono dopo 4 anni: anno X usabile fino a dichiarazione anno X+4
+    # Si compensano in ordine cronologico (le più vecchie prima)
+    if minus_by_year is None and minusvalenze_pregresse > 0:
+        # Fallback: se non c'è dettaglio per anno, assume anno-1
+        minus_by_year = {anno - 1: minusvalenze_pregresse}
+    elif minus_by_year is None:
+        minus_by_year = {}
+
+    # Filtra per scadenza: anno_maturazione + 4 >= anno fiscale corrente
+    minus_valid = {}     # {anno: importo} — solo quelle ancora valide
+    minus_expired = {}   # {anno: importo} — scadute
+    for y, amt in sorted(minus_by_year.items()):
+        if amt <= 0:
+            continue
+        if y + 4 >= anno:
+            minus_valid[y] = amt
+        else:
+            minus_expired[y] = amt
+            print(f"  ⚠ Minusvalenze anno {y}: €{amt:,.2f} SCADUTE (limite: {y+4})")
+
+    # Applica le valide in ordine cronologico (le più vecchie prima — FIFO sulle minus)
+    minus_applied_detail = {}  # {anno: importo_applicato}
     minus_preg_applied = 0.0
-    if minusvalenze_pregresse > 0 and total_gain > 0:
-        minus_preg_applied = min(minusvalenze_pregresse, total_gain)
+    remaining_gain = total_gain
+    for y in sorted(minus_valid.keys()):
+        if remaining_gain <= 0:
+            break
+        applied = min(minus_valid[y], remaining_gain)
+        minus_applied_detail[y] = applied
+        minus_preg_applied += applied
+        remaining_gain -= applied
+        print(f"  Minusvalenze anno {y}: compensate €{applied:,.2f}" +
+              (f" (residuo anno {y}: €{minus_valid[y] - applied:,.2f})" if applied < minus_valid[y] else " (esaurite)"))
+
+    if minus_preg_applied > 0:
         total_gain -= minus_preg_applied
-        print(f"  Minusvalenze pregresse applicate: -{minus_preg_applied:,.2f} EUR (residuo: {minusvalenze_pregresse - minus_preg_applied:,.2f})")
+
+    # Calcola residuo per anno (non utilizzate, non scadute)
+    minus_residue_by_year = {}
+    for y, amt in sorted(minus_valid.items()):
+        used = minus_applied_detail.get(y, 0)
+        residue = amt - used
+        if residue > 0:
+            minus_residue_by_year[y] = residue
 
     tax_rt = max(0, total_gain * TAX_RATE_RT)
 
@@ -780,9 +824,21 @@ def run_calculation(csv_file: str, anno: int, method: str = "lifo",
             "option_plus": opt_plus, "option_minus": opt_minus,
             "futures_plus": fut_plus, "futures_minus": fut_minus,
             "forex_trading_plus": forex_trd_plus, "forex_trading_minus": forex_trd_minus,
-            "minusvalenze_pregresse": minusvalenze_pregresse,
-            "minus_preg_applied": minus_preg_applied,
-            "minus_preg_residue": max(0, minusvalenze_pregresse - minus_preg_applied + (abs(total_gain) if total_gain < 0 else 0)),
+            "minusvalenze_pregresse": sum(minus_by_year.values()) if minus_by_year else 0,
+            "minus_by_year": minus_by_year,           # input: {anno: importo}
+            "minus_valid": minus_valid,                # valide (non scadute)
+            "minus_expired": minus_expired,            # scadute
+            "minus_applied_detail": minus_applied_detail,  # {anno: importo_compensato}
+            "minus_preg_applied": minus_preg_applied,  # totale compensato
+            "minus_residue_by_year": minus_residue_by_year,  # {anno: residuo}
+            "gain_raw": gain_raw,
+            # Nuove minusvalenze anno corrente (se total_gain < 0 dopo compensazione)
+            "minus_new_year": abs(min(0, total_gain)),
+            # Minusvalenze da riportare = residue pregresse + nuove anno corrente
+            # (ognuna con il suo anno, per la prossima Sezione VII)
+            "minus_next_rt": {**minus_residue_by_year,
+                              **(({anno: abs(min(0, total_gain))} if total_gain < 0 else {}))},
+            "minus_next_rt_total": sum(minus_residue_by_year.values()) + abs(min(0, total_gain)),
             "total_gain": total_gain, "tax": tax_rt,
         },
         "rm": {
@@ -836,8 +892,24 @@ def output_text(data: dict, config: dict, output_file: str = None):
         p(f"  Minus. pregresse:                                    {-rt['minus_preg_applied']:>+12.2f} EUR")
     p(f"  TOTALE RT:                                           {rt['total_gain']:>+12.2f} EUR")
     p(f"  Imposta RT (26%):                                    {rt['tax']:>12.2f} EUR")
-    if rt.get("minus_preg_residue", 0) > 0:
-        p(f"  Minusvalenze riportabili: {rt['minus_preg_residue']:>10.2f} EUR (max 4 anni)")
+    # Minusvalenze scadute
+    if rt.get("minus_expired"):
+        for y in sorted(rt["minus_expired"].keys()):
+            p(f"  ✗ Minusvalenze anno {y}: {rt['minus_expired'][y]:>12.2f} EUR — SCADUTE (limite {y+4})")
+
+    # Minusvalenze da riportare nel prossimo Quadro RT (Sezione VII)
+    minus_next = rt.get("minus_next_rt", {})
+    minus_next_total = rt.get("minus_next_rt_total", 0)
+    if minus_next_total > 0:
+        p(f"\n  ➜ MINUSVALENZE DA RIPORTARE NEL PROSSIMO RT (Sez. VII):")
+        for y in sorted(minus_next.keys()):
+            if minus_next[y] > 0:
+                scadenza = y + 4
+                p(f"    Anno {y}: {minus_next[y]:>12.2f} EUR  (scade {scadenza})")
+        p(f"    {'─' * 40}")
+        p(f"    TOTALE:  {minus_next_total:>12.2f} EUR")
+    elif rt.get("minusvalenze_pregresse", 0) > 0:
+        p(f"  ✓ Minusvalenze pregresse interamente compensate")
 
     p(f"\n── QUADRO RM — Redditi di Capitale ──")
     p(f"  Lordo: {rm['total_gross']:.2f} EUR  |  Ritenute: {rm['total_withholding']:.2f} EUR")
@@ -999,6 +1071,10 @@ def output_xlsx(data: dict, config: dict, output_file: str):
     cover_rows += [
         ("NETTO Plusvalenze", "-", rt["total_gain"]),
         ("Imposta RT 26%", "-", rt["tax"]),
+    ]
+    if rt.get("minus_next_rt_total", 0) > 0:
+        cover_rows.append(("⚠ Minus. da riportare nel prossimo RT", "-", rt["minus_next_rt_total"]))
+    cover_rows += [
         ("Dividendi + Interessi (netto)", "-", rm["total_gross"] + rm["total_withholding"]),
         ("Imposta RM 26%", "-", rm["to_pay"]),
         ("IVAFE", "-", rw["ivafe"]),
@@ -1119,10 +1195,43 @@ def output_xlsx(data: dict, config: dict, output_file: str):
     c = ws.cell(row=r, column=5, value=rt["tax"])
     c.number_format = EUR
     c.font = BOLD
-    if rt.get("minus_preg_residue", 0) > 0:
+    # Minusvalenze scadute
+    if rt.get("minus_expired"):
         r += 1
-        ws.cell(row=r, column=2, value=f"Minusvalenze riportabili (max 4 anni)").font = SMALL
-        ws.cell(row=r, column=5, value=rt["minus_preg_residue"]).number_format = EUR
+        for y in sorted(rt["minus_expired"].keys()):
+            ws.cell(row=r, column=2, value=f"✗ Minusvalenze anno {y} — SCADUTE (limite {y+4})").font = Font(
+                name="Calibri", italic=True, size=10, color="CC0000")
+            ws.cell(row=r, column=5, value=rt["minus_expired"][y]).number_format = EUR
+            r += 1
+
+    # Minusvalenze da riportare nel prossimo RT (Sezione VII)
+    minus_next = rt.get("minus_next_rt", {})
+    minus_next_total = rt.get("minus_next_rt_total", 0)
+    if minus_next_total > 0:
+        r += 1
+        ws.cell(row=r, column=2, value="MINUSVALENZE DA RIPORTARE NEL PROSSIMO RT (Sez. VII)").font = Font(
+            name="Calibri", bold=True, size=10, color="CC6600")
+        r += 1
+        # Header
+        ws.cell(row=r, column=2, value="Anno maturazione").font = SMALL
+        ws.cell(row=r, column=3, value="Importo €").font = SMALL
+        ws.cell(row=r, column=4, value="Scadenza").font = SMALL
+        r += 1
+        for y in sorted(minus_next.keys()):
+            if minus_next[y] > 0:
+                ws.cell(row=r, column=2, value=y).font = NORMAL
+                ws.cell(row=r, column=3, value=minus_next[y]).number_format = EUR
+                ws.cell(row=r, column=4, value=y + 4).font = NORMAL
+                r += 1
+        amber_row(ws, r, 5)
+        ws.cell(row=r, column=2, value="Totale da riportare").font = BOLD
+        c = ws.cell(row=r, column=3, value=minus_next_total)
+        c.number_format = EUR
+        c.font = BOLD
+    elif rt.get("minusvalenze_pregresse", 0) > 0:
+        r += 1
+        ws.cell(row=r, column=2, value="✓ Minusvalenze pregresse interamente compensate").font = Font(
+            name="Calibri", italic=True, size=10, color="008800")
     r += 2
 
     # ── QUADRO RM ──
@@ -1591,7 +1700,9 @@ Riferimenti normativi:
     parser.add_argument("--txt", help="Output file TXT con riepilogo testuale")
     parser.add_argument("--no-xlsx", action="store_true", help="Non generare XLSX")
     parser.add_argument("--minusvalenze", type=float, default=0,
-                        help="Minusvalenze anni precedenti da compensare (EUR, max 4 anni)")
+                        help="Minusvalenze totali anni precedenti (EUR). Usa --minus-anno per dettaglio.")
+    parser.add_argument("--minus-anno", action="append", metavar="ANNO:IMPORTO",
+                        help="Minusvalenze per anno (es: --minus-anno 2021:86907 --minus-anno 2022:5000)")
 
     args = parser.parse_args()
 
@@ -1610,8 +1721,19 @@ Riferimenti normativi:
     print(f"  {config['name']} · {config['account']}")
     print("=" * 60)
 
+    # Parse minusvalenze per anno
+    minus_by_year = None
+    if args.minus_anno:
+        minus_by_year = {}
+        for entry in args.minus_anno:
+            y_str, amt_str = entry.split(":")
+            minus_by_year[int(y_str)] = float(amt_str)
+    elif args.minusvalenze > 0:
+        minus_by_year = {args.anno - 1: args.minusvalenze}
+
     data = run_calculation(args.csv, args.anno, args.metodo,
-                           minusvalenze_pregresse=args.minusvalenze)
+                           minusvalenze_pregresse=args.minusvalenze,
+                           minus_by_year=minus_by_year)
 
     # Output testo
     txt_file = args.txt
